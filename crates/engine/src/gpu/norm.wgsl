@@ -1,7 +1,7 @@
 // Rows of `n` channels, brought to unit size (or zero mean and unit deviation).
 // A workgroup takes eight rows and reads each side by side, then adds up in two
 // steps.
-struct P { rows: u32, n: u32, x_at: u32, y_at: u32, eps: f32 }
+struct P { rows: u32, n: u32, x_at: u32, y_step: u32, eps: f32 }
 var<immediate> p: P;
 @group(0) @binding(0) var<storage, read_write> y: array<vec4<F>>;
 @group(0) @binding(1) var<storage, read> scale: array<vec4<F>>;
@@ -46,7 +46,7 @@ fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) m
         //?LAYER mean = sum.x;
         let k = inverseSqrt(sum.y - mean * mean + p.eps);
         let start = p.x_at / 4u + (first + r) * n;
-        let to = p.y_at / 4u + (first + r) * n;
+        let to = (first + r) * p.y_step / 4u;
         for (var i = me; i < n; i += GROUP) {
             var v = (vec4<f32>(SOURCE[start + i]) - mean) * k * vec4<f32>(scale[i]);
             //?LAYER v += vec4<f32>(shift[i]);

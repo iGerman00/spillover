@@ -24,6 +24,9 @@ pub struct Abilities {
     /// How to use them, if they are faster.
     pub product: Option<Product>,
     pub look: Option<Look>,
+    /// Whether 16 rows and 64 queries at a time are faster than fewer, with weights and rows
+    /// laid out for that.
+    pub wide: bool,
 }
 
 /// A way to multiply matrices with `matmul_lean.wgsl`.
@@ -97,14 +100,22 @@ impl Abilities {
             Some(_) => info.subgroup_max_size.clamp(16, 128),
             None => 64,
         };
+        // Only a wish: they are used if they turn out right and faster. Other vendors keep what they
+        // had, as nobody tried. SPILLOVER_WIDE is for trying it elsewhere (1), or without (0).
+        let wide = match std::env::var("SPILLOVER_WIDE").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => info.vendor == 0x1002,
+        };
+        let wide = wide && half && tile.is_none() && adapter.limits().max_compute_workgroup_storage_size >= 16384;
         let single = metal || plain.as_deref() == Some("single");
         let teams = single && tile.is_some() && has(wgpu::Features::SUBGROUP);
-        Self { half, tile, single, together, block: 64, teams, product: None, look: None }.sized()
+        Self { half, tile, single, together, block: 64, teams, product: None, look: None, wide }.sized()
     }
 
-    /// Without matrix units.
+    /// Without matrix units or wide kernels.
     pub fn plain(self) -> Self {
-        Self { tile: None, together: 64, teams: false, product: None, look: None, ..self }.sized()
+        Self { tile: None, together: 64, teams: false, product: None, look: None, wide: false, ..self }.sized()
     }
 
     /// Metal gets small blocks, as all sums of a block have to fit into registers.
@@ -117,8 +128,10 @@ fn source(kernel: &str) -> &'static str {
     match kernel {
         "matmul" => include_str!("matmul.wgsl"),
         "matmul_plain" => include_str!("matmul_plain.wgsl"),
+        "matmul_wide" => include_str!("matmul_wide.wgsl"),
         "matmul_lean" => include_str!("matmul_lean.wgsl"),
         "attention" => include_str!("attention.wgsl"),
+        "attention_wide" => include_str!("attention_wide.wgsl"),
         "attention_lean" => include_str!("attention_lean.wgsl"),
         "norm" => include_str!("norm.wgsl"),
         "rotary" => include_str!("rotary.wgsl"),
@@ -469,6 +482,8 @@ mod tests {
         ("matmul_plain", &[&["FLAT"], &["FLAT", "BIAS", "ADD"], &["FLAT", "BIAS", "GELU"], &["CONV", "BIAS"]]),
         ("attention", &[&[], &["BIAS"], &["GATE"], &["GATE", "GAIN"]]),
         ("matmul_lean", &[&["FLAT"], &["FLAT", "BIAS", "ADD"], &["FLAT", "BIAS", "GELU"], &["CONV", "BIAS"]]),
+        ("matmul_wide", &[&["FLAT"], &["FLAT", "BIAS", "ADD"], &["FLAT", "BIAS", "GELU"], &["CONV", "BIAS"]]),
+        ("attention_wide", &[&[], &["BIAS"], &["GATE"], &["GATE", "GAIN"]]),
         ("attention_lean", &[&[], &["BIAS"], &["GATE"], &["GATE", "GAIN"]]),
         ("norm", &[&[], &["LAYER"], &["COPY"], &["LAYER", "COPY"]]),
         ("rotary", &[&[]]),
@@ -489,24 +504,25 @@ mod tests {
     #[test]
     fn shaders_translate_everywhere() {
         let gpus = [
-            Abilities { half: true, tile: Some((16, true)), single: false, together: 32, block: 64, teams: false, product: None, look: None },
-            Abilities { half: true, tile: Some((16, false)), single: false, together: 64, block: 64, teams: false, product: None, look: None },
-            Abilities { half: true, tile: Some((8, true)), single: true, together: 32, block: 32, teams: false, product: None, look: None },
-            Abilities { half: true, tile: Some((8, false)), single: true, together: 32, block: 32, teams: false, product: None, look: None },
-            Abilities { half: true, tile: None, single: true, together: 64, block: 64, teams: false, product: None, look: None },
-            Abilities { half: false, tile: None, single: false, together: 64, block: 64, teams: false, product: None, look: None },
+            Abilities { half: true, tile: Some((16, true)), single: false, together: 32, block: 64, teams: false, product: None, look: None, wide: false },
+            Abilities { half: true, tile: Some((16, false)), single: false, together: 64, block: 64, teams: false, product: None, look: None, wide: false },
+            Abilities { half: true, tile: Some((8, true)), single: true, together: 32, block: 32, teams: false, product: None, look: None, wide: false },
+            Abilities { half: true, tile: Some((8, false)), single: true, together: 32, block: 32, teams: false, product: None, look: None, wide: false },
+            Abilities { half: true, tile: None, single: true, together: 64, block: 64, teams: false, product: None, look: None, wide: false },
+            Abilities { half: true, tile: None, single: false, together: 64, block: 64, teams: false, product: None, look: None, wide: true },
+            Abilities { half: false, tile: None, single: false, together: 64, block: 64, teams: false, product: None, look: None, wide: false },
         ];
         for able in &gpus {
             for (kernel, variants) in KERNELS {
                 let lean = kernel.ends_with("_lean");
-                if lean && !(able.single && able.tile.is_some()) || (*kernel == "matmul" && able.tile.is_none()) || (*kernel == "matmul_plain" && able.tile.is_some()) {
+                if lean && !(able.single && able.tile.is_some()) || (*kernel == "matmul" && able.tile.is_none()) || (*kernel == "matmul_plain" && able.tile.is_some()) || (kernel.ends_with("_wide") && !able.wide) {
                     continue;
                 }
                 for flags in *variants {
                     for head in if kernel.starts_with("attention") { &[32, 64, 80][..] } else { &[0] } {
                         let taps = if flags.contains(&"CONV") { 9 } else { 1 };
                         for step in if lean { &[1, 4][..] } else { &[1] } {
-                            let mut numbers = vec![("ROWS", 32), ("COLS", 32), ("TAPS", taps), ("HEAD", *head), ("SPAN", 256)];
+                            let mut numbers = vec![("ROWS", 32), ("COLS", 32), ("TAPS", taps), ("HEAD", *head), ("SPAN", 256), ("TEAM", 80), ("BESIDE", if *head > 32 { head / 8 } else { 8 })];
                             if lean {
                                 numbers.extend([("DOWN", 2), ("ACROSS", 2), ("STEP", *step), ("TEAMS", 2), ("HOLD", *step / 4)]);
                             }

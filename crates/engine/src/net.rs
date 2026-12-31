@@ -173,6 +173,10 @@ pub trait Backend {
     type T;
 
     fn weights(&self, values: Floats) -> Self::W;
+    /// Weights of a [`Linear`], row-major [n_out, n_in], in the order the backend likes best.
+    fn matrix(&self, values: Floats, _n_in: usize) -> Self::W {
+        self.weights(values)
+    }
     /// What went wrong so far, such as running out of memory.
     fn trouble(&self) -> Option<String> {
         None
@@ -238,7 +242,7 @@ impl<B: Backend> Loader<'_, B> {
     fn biased(&self, name: &str, w: Floats, n_in: usize, n_out: usize) -> Result<Linear<B::W>, Error> {
         let bias = format!("{name}.bias");
         let b = if self.file.has(&bias) { Some(self.vector(&bias, n_out)?) } else { None };
-        Ok(Linear { w: self.on.weights(w), b, n_in, n_out: pad(n_out) })
+        Ok(Linear { w: self.on.matrix(w, n_in), b, n_in, n_out: pad(n_out) })
     }
 
     /// [out, in, 3, 3] becomes [out, 9, in].
@@ -373,8 +377,8 @@ impl<B: Backend> Loader<'_, B> {
             query: w(q),
             bias: w(b),
             norm: self.rms(&n("norm"), dim, 1e-6)?,
-            key_value: Linear { w: w(wide_kv), b: None, n_in: dim, n_out: 2 * heads * wide },
-            out: Linear { w: w(wide_back), b: None, n_in: heads * wide, n_out: dim },
+            key_value: Linear { w: self.on.matrix(wide_kv.into(), dim), b: None, n_in: dim, n_out: 2 * heads * wide },
+            out: Linear { w: self.on.matrix(wide_back.into(), heads * wide), b: None, n_in: heads * wide, n_out: dim },
             norm_feed: self.rms(&n("feed_forward_norm"), dim, 1e-6)?,
             feed_in: self.linear(&n("feed_forward_in"), dim, 4 * dim)?,
             feed_out: self.linear(&n("feed_forward_out"), 2 * dim, dim)?,
