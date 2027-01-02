@@ -391,7 +391,12 @@ impl App {
             self.solo(i, only);
         }
 
-        let inner = lane_wave(well);
+        let piano = self.piano_split_state();
+        let split_button = (i == 3 && piano.is_some()).then(|| Rect::from_center_size(pos2(well.right() - 92.0, well.center().y), vec2(124.0, 24.0)));
+        let inner = match split_button {
+            Some(button) => Rect::from_min_max(lane_wave(well).min, pos2(button.left() - 8.0, lane_wave(well).bottom())),
+            None => lane_wave(well),
+        };
         let Some(song) = self.shown() else { return };
         let (frames, done) = (song.frames, matches!(song.state, State::Done(_)));
         let gain = self.gains().get(i).copied().unwrap_or(0.0);
@@ -432,6 +437,23 @@ impl App {
                 self.drag_out(&[i], frame);
             }
             r.on_hover_cursor(CursorIcon::Grab).tip(format!("Drag {} into another program", name.to_lowercase()));
+        }
+
+        if let Some(rect) = split_button {
+            let splitting = piano == Some(true);
+            let label = if splitting { "Splitting piano..." } else { "Split Piano" };
+            let help = if splitting { "The piano is being split out of Other" } else { "Split the piano out of Other into Piano and Rest" };
+            let clicked = ui
+                .add_enabled_ui(!splitting, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| lamp_button(ui, &mut self.motion, rect.size(), label, false, LAMP).tip(help).clicked()).inner
+                })
+                .inner;
+            if clicked {
+                let ctx = ui.ctx().clone();
+                if let Some(id) = self.shown_id() {
+                    self.split_piano(&ctx, id);
+                }
+            }
         }
     }
 

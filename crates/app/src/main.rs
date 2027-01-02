@@ -13,6 +13,7 @@ mod lanes;
 mod lens;
 mod litter;
 mod motion;
+mod piano;
 mod player;
 mod settings;
 mod setup;

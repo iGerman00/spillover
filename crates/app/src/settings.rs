@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use spillover_engine::{Device, Model, Quality};
 
 pub const LEAST: [f32; 2] = [820.0, 640.0];
+/// The program that splits Other into piano and the rest, if it is on the path.
+pub const SEPARATOR: &str = "audio-separator";
+/// The separator model for the piano.
+pub const PIANO_MODEL: &str = "htdemucs_6s.yaml";
 
 pub type Place = (Device, Option<String>);
 
@@ -24,6 +28,10 @@ pub struct Settings {
     pub turns: Option<bool>,
     /// Where stems go; a folder per song is made inside.
     pub output: PathBuf,
+    /// The audio-separator program, or the full path to it.
+    pub separator_cmd: String,
+    /// The audio-separator model that splits the Other stem.
+    pub piano_model: String,
     pub reduce_motion: bool,
     /// Leave only the waveforms.
     pub hide_lamps: bool,
@@ -44,7 +52,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let music = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        Self { large: false, quality: None, cpu: false, gpu: None, models: None, turns: None, output: music.join("Spillover"), reduce_motion: false, hide_lamps: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
+        Self { large: false, quality: None, cpu: false, gpu: None, models: None, turns: None, output: music.join("Spillover"), separator_cmd: SEPARATOR.into(), piano_model: PIANO_MODEL.into(), reduce_motion: false, hide_lamps: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
     }
 }
 
@@ -106,5 +114,25 @@ impl Settings {
         let temp = path.with_extension("tmp");
         std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(temp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_learn_the_piano_fields() {
+        let old = r#"{"large":true,"output":"/music/Spillover","volume":0.5}"#;
+        let found: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((found.separator_cmd.as_str(), found.piano_model.as_str()), (SEPARATOR, PIANO_MODEL));
+        assert!(found.large && found.volume == 0.5);
+        let edited = Settings {
+            separator_cmd: r"C:\venv\Scripts\audio-separator.exe".into(),
+            piano_model: "piano_mel_band_roformer.ckpt".into(),
+            ..Settings::default()
+        };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();
+        assert_eq!(back, edited);
     }
 }

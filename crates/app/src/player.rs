@@ -118,6 +118,17 @@ impl Player {
         self.bank = bank;
     }
 
+    /// Puts another bank of the same song on in place of the one playing. Where it is and
+    /// whether it plays stay as they were; the sound dips for a moment while they change.
+    pub fn replace_bank(&mut self, bank: Arc<Bank>) {
+        let s = &self.shared;
+        s.retired.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *s.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(bank.clone());
+        s.stem_count.store(bank.stems(), Relaxed);
+        s.swap.store(true, Release);
+        self.bank = Some(bank);
+    }
+
     /// Call once per frame.
     pub fn tick(&mut self) {
         let s = &self.shared;
@@ -508,5 +519,26 @@ mod tests {
         assert_eq!(gains(&player), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         player.load(None);
         assert_eq!(player.shared.stem_count.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn swapping_banks_in_place_keeps_playing_the_same_place_with_five_stems() {
+        let frames = 1000;
+        let tone = |k: f32| -> [Vec<f32>; 2] { [vec![k; frames], vec![k; frames]] };
+        let mut player = Player::new(0.8);
+        let four = Arc::new(Bank::new(&tone(0.5), 4));
+        four.fill(&[tone(0.1), tone(0.1), tone(0.1), tone(0.2)]);
+        player.load(Some(four));
+        player.shared.playing.store(true, Relaxed);
+        player.shared.position.store(1234, Relaxed);
+        let five = Arc::new(Bank::new(&tone(0.5), 5));
+        five.fill(&[tone(0.1), tone(0.1), tone(0.1), tone(0.15), tone(0.05)]);
+        player.replace_bank(five.clone());
+        assert_eq!(player.shared.stem_count.load(Relaxed), 5);
+        assert!(Arc::ptr_eq(player.bank.as_ref().unwrap(), &five));
+        // Still playing, at the same place.
+        assert!(player.playing() && player.position() == 1234);
+        assert!(player.shared.next.lock().unwrap().as_ref().is_some_and(|b| Arc::ptr_eq(b, &five)));
+        assert!(player.shared.swap.load(Acquire));
     }
 }

@@ -19,6 +19,7 @@ use crate::lens::{Film, Lens, TIMES};
 use crate::litter::Litter;
 use crate::motion::{Feel, Motion, QUICK};
 use crate::export::{self, Format, Mix, MixStem};
+use crate::piano;
 use crate::player::{Player, gain};
 use crate::settings::{self, Place, Settings};
 use crate::stage::{Growth, Spill, clock};
@@ -157,6 +158,8 @@ pub struct App {
     window_at: Option<egui::Pos2>,
     worker: Worker,
     desktop: Desktop,
+    /// Piano splits on their way, and where each song's word of them will come from.
+    piano: Vec<(usize, Receiver<(usize, piano::Outcome)>)>,
     songs: Vec<Song>,
     shown: Option<usize>,
     next_id: usize,
@@ -217,6 +220,7 @@ impl App {
             window_at: None,
             worker: Worker::new(wake.clone()),
             desktop: Desktop::new(cc, wake),
+            piano: Vec::new(),
             motion: Motion::new(settings.reduce_motion),
             player: Player::new(settings.volume),
             missing: Vec::new(),
@@ -680,10 +684,21 @@ impl App {
         self.mixer.iter().map(|s| if s.mute || (solo && !s.solo) { 0.0 } else { gain(s.level) }).collect()
     }
 
-    /// Makes room for `count` lanes, keeping the settings of those that were there.
+    /// Makes room for `count` lanes, keeping the settings of those that were there. Where a
+    /// four-stem song meets a split one, Other has become Piano, so those lanes begin afresh.
     fn fit_mixer(&mut self, count: usize) {
         let count = count.clamp(1, MAX_STEMS);
-        self.mixer.resize(count, Strip { level: 1.0, mute: false, solo: false });
+        let was = self.mixer.len();
+        let fresh = Strip { level: 1.0, mute: false, solo: false };
+        self.mixer.resize(count, fresh);
+        if (was <= 4) != (count <= 4) {
+            if count > 3 {
+                self.mixer[3] = fresh;
+            }
+            if count > 4 {
+                self.mixer[4] = fresh;
+            }
+        }
         self.mixture = ((usize::MAX, usize::MAX, usize::MAX), [0.0; MAX_STEMS]);
         self.spills.clear();
         self.apply_mixer();
@@ -903,6 +918,16 @@ impl App {
                 if r.on_disabled_hover_text("Not while they are in use").tip("The networks move along").clicked() {
                     self.ask(ui.ctx(), || rfd::FileDialog::new().set_title("Where should networks be kept?").pick_folder().map_or(Choice::Nothing, Choice::Models));
                 }
+            });
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Piano splitting").font(legend(12.5)).color(QUIET));
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Program").font(body(12.5)).color(QUIET)).on_hover_text("audio-separator, or the full path to it");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.separator_cmd).hint_text(settings::SEPARATOR).desired_width(WIDTH - 96.0).font(body(13.0)));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Piano model").font(body(12.5)).color(QUIET)).on_hover_text("The audio-separator model that splits the Other stem");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.piano_model).hint_text(settings::PIANO_MODEL).desired_width(WIDTH - 96.0).font(body(13.0)));
             });
             ui.add_space(4.0);
             switch(ui, &mut self.motion, WIDTH, &mut self.settings.cpu, "Leave the GPU alone").tip("Splits on the processor instead, which takes much longer.");
@@ -1258,6 +1283,82 @@ impl App {
         }
     }
 
+    // ---- piano
+
+    /// Whether a song's Other stem is being split into piano and the rest right now.
+    pub fn splitting_piano(&self, id: usize) -> bool {
+        self.piano.iter().any(|(song, _)| *song == id)
+    }
+
+    /// Whether the shown song's Other can be split into piano and rest, and whether that is
+    /// already under way. Nothing when the button has no place.
+    pub fn piano_split_state(&self) -> Option<bool> {
+        let song = self.shown()?;
+        let standard = song.lanes.len() == 4 && song.lanes.get(3).is_some_and(|l| l.file == "other");
+        (matches!(song.state, State::Done(_)) && standard).then(|| self.splitting_piano(song.id))
+    }
+
+    /// Starts splitting the Other stem of a song on a thread of its own.
+    pub fn split_piano(&mut self, ctx: &egui::Context, id: usize) {
+        if self.splitting_piano(id) {
+            return;
+        }
+        let Some(song) = self.songs.iter().find(|s| s.id == id) else { return };
+        let State::Done(folder) = &song.state else { return };
+        if song.lanes.len() != 4 || song.lanes.get(3).is_none_or(|l| l.file != "other") {
+            return;
+        }
+        let (command, model) = (self.settings.separator_cmd.trim(), self.settings.piano_model.trim());
+        let request = piano::Request {
+            id,
+            song: song.path.clone(),
+            folder: folder.clone(),
+            command: if command.is_empty() { settings::SEPARATOR.into() } else { command.to_string() },
+            model: if model.is_empty() { settings::PIANO_MODEL.into() } else { model.to_string() },
+        };
+        let wake = ctx.clone();
+        let hear = piano::start(request, move || wake.request_repaint());
+        self.piano.push((id, hear));
+        ctx.request_repaint();
+    }
+
+    fn piano_heard(&mut self, id: usize, outcome: piano::Outcome) {
+        match outcome {
+            piano::Outcome::Done { folder, bank, peaks, stems } => {
+                let Some(song) = self.song(id) else { return };
+                // The song may have been closed or split again into another folder while the separator worked.
+                if !matches!(&song.state, State::Done(here) if *here == folder) || song.lanes.len() != 4 || bank.stems() != 5 || stems.len() != 5 {
+                    return;
+                }
+                song.lanes = lanes::piano();
+                song.stems = stems;
+                song.peaks = peaks;
+                song.frames = bank.frames();
+                (song.settled, song.drafted) = (bank.frames(), bank.frames());
+                song.growing.clear();
+                song.bank = Some(bank.clone());
+                if self.shown == Some(id) {
+                    self.spills.clear();
+                    // Vocals, drums and bass keep their strips. Piano and rest begin at full.
+                    let fresh = Strip { level: 1.0, mute: false, solo: false };
+                    self.mixer.resize(5, fresh);
+                    self.mixer[3] = fresh;
+                    self.mixer[4] = fresh;
+                    self.mixture = ((usize::MAX, usize::MAX, usize::MAX), [0.0; MAX_STEMS]);
+                    self.apply_mixer();
+                    self.player.replace_bank(bank);
+                }
+            }
+            piano::Outcome::Failed(e) => {
+                // The four stems still stand. Say what went wrong if the song is still there
+                // to be split; a song closed in the meantime has nobody to tell.
+                if self.songs.iter().any(|s| s.id == id && matches!(s.state, State::Done(_)) && s.lanes.len() == 4) {
+                    self.say(e);
+                }
+            }
+        }
+    }
+
     /// How much of each stem there is around the playhead, as parts of a full tank.
     fn mixture(&mut self) -> [f32; MAX_STEMS] {
         const MOST: f32 = 0.92;
@@ -1418,6 +1519,21 @@ impl App {
             Some(Ok(found)) => (self.machine, self.measuring) = (Some(found), None),
             Some(Err(TryRecvError::Disconnected)) => self.measuring = None,
             _ => {}
+        }
+        let mut i = 0;
+        while i < self.piano.len() {
+            let heard = self.piano[i].1.try_recv();
+            match heard {
+                Ok((id, outcome)) => {
+                    self.piano.remove(i);
+                    self.piano_heard(id, outcome);
+                }
+                Err(TryRecvError::Empty) => i += 1,
+                Err(TryRecvError::Disconnected) => {
+                    let (id, _) = self.piano.remove(i);
+                    self.piano_heard(id, piano::Outcome::Failed("The piano splitter stopped without an answer".into()));
+                }
+            }
         }
         if let Some((d, ..)) = &self.download {
             ctx.request_repaint_after(Duration::from_millis(100));
