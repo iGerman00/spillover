@@ -977,4 +977,25 @@ mod tests {
         let kinds = [("A", Vulkan), ("A", Vulkan), ("B", Vulkan), ("A", Dx12), ("A", Dx12)].map(|(n, b)| (n.to_string(), b));
         assert_eq!(numbered(&kinds), ["A", "A (2)", "B", "A", "A (2)"]);
     }
+
+    #[test]
+    fn normal_stays_within_its_rows() {
+        let Ok((gpu, _)) = Gpu::open(None) else {
+            eprintln!("skipped: no GPU here");
+            return;
+        };
+        const N: usize = 4;
+        // One row more than fits into 32768 workgroups, so that nearly as many are left over.
+        let rows = 32768 * 8 + 1;
+        // Room for the rows of all of them, as a broken shader must not leave the buffer.
+        let all = 2 * 32768 * 8;
+        let x = gpu.upload(&vec![0.5; all * N]);
+        let norm = Norm { scale: gpu.weights(vec![1.0; N].into()), shift: None, dim: N, eps: 1e-5 };
+        gpu.normal(&norm, None, &x, rows);
+        let out = gpu.read(&x, all * N);
+        assert_eq!(gpu.trouble(), None);
+        let (inside, beyond) = out.split_at(rows * N);
+        assert!(inside.iter().all(|v| (v - 1.0).abs() < 0.01), "rows were left out");
+        assert_eq!(beyond.iter().filter(|v| **v != 0.5).count(), 0, "numbers changed past the last row");
+    }
 }
