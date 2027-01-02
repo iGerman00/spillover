@@ -18,7 +18,8 @@ var<workgroup> parts: array<vec2<f32>, GROUP>;
 fn main(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) me: u32) {
     let n = p.n / 4u;
     let first = (id.x + id.y * 32768u) * AT_ONCE;
-    let rows = min(AT_ONCE, p.rows - first);
+    // Above 32768 workgroups some are left over. They start past the end and get no rows.
+    let rows = min(AT_ONCE, p.rows - min(first, p.rows));
     for (var r = 0u; r < rows; r++) {
         let start = p.x_at / 4u + (first + r) * n;
         var sum = vec2<f32>();
