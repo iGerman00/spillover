@@ -9,6 +9,7 @@ mod genie;
 mod glyphs;
 mod haze;
 mod job;
+mod lanes;
 mod lens;
 mod litter;
 mod motion;

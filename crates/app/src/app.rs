@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CursorIcon, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, Role, pos2, vec2};
 use spillover_engine::model::Weights;
-use spillover_engine::{Machine, Model, Quality, Stem, is_supported};
+use spillover_engine::{Machine, Model, Quality, is_supported};
 use spillover_models::{self as models, Download};
 
 use crate::bank::{Bank, PEAK};
@@ -13,11 +13,12 @@ use crate::burn::Burn;
 use crate::desktop::{Desktop, News};
 use crate::genie::Genie;
 use crate::glyphs::Glyphs;
-use crate::job::{Note, Order, Wake, Worker, stem_file};
+use crate::job::{Note, Order, Wake, Worker};
+use crate::lanes::{self, LaneSpec, MAX_STEMS};
 use crate::lens::{Film, Lens, TIMES};
 use crate::litter::Litter;
 use crate::motion::{Feel, Motion, QUICK};
-use crate::export::{self, Format, Mix};
+use crate::export::{self, Format, Mix, MixStem};
 use crate::player::{Player, gain};
 use crate::settings::{self, Place, Settings};
 use crate::stage::{Growth, Spill, clock};
@@ -61,7 +62,10 @@ pub struct Song {
     seen: Instant,
     pub frames: usize,
     pub peaks: Vec<f32>,
-    pub stems: [Vec<f32>; 4],
+    /// Loudest samples of each stem in its own lane, in the order of `lanes`.
+    pub stems: Vec<Vec<f32>>,
+    /// The stems the song has, in the order they are shown.
+    pub lanes: Vec<LaneSpec>,
     /// Frames whose stems are final, and those there is at least a draft of.
     pub settled: usize,
     drafted: usize,
@@ -74,7 +78,7 @@ impl Song {
     fn forget(&mut self) {
         self.peaks.clear();
         self.film = Film::default();
-        self.stems = Default::default();
+        self.stems = vec![Vec::new(); self.lanes.len()];
         self.growing.clear();
         (self.settled, self.drafted) = (0, 0);
         self.frames = 0;
@@ -148,7 +152,7 @@ pub struct App {
     updates: Updates,
     tank: Tank,
     /// What the tank holds of each stem, and of which moment that is.
-    mixture: ((usize, usize, usize), [f32; 4]),
+    mixture: ((usize, usize, usize), [f32; MAX_STEMS]),
     /// Where the window was.
     window_at: Option<egui::Pos2>,
     worker: Worker,
@@ -158,8 +162,8 @@ pub struct App {
     next_id: usize,
     pub run: Option<Run>,
     pub spills: Vec<Spill>,
-    pub mixer: [Strip; 4],
-    pub levels: [f32; 4],
+    pub mixer: Vec<Strip>,
+    pub levels: [f32; MAX_STEMS],
     /// Weights the chosen model still lacks, and those each one does.
     pub missing: Vec<Weights>,
     pub lacks: [Vec<Weights>; 2],
@@ -228,8 +232,8 @@ impl App {
             next_id: 0,
             run: None,
             spills: Vec::new(),
-            mixer: [Strip { level: 1.0, mute: false, solo: false }; 4],
-            levels: [0.0; 4],
+            mixer: vec![Strip { level: 1.0, mute: false, solo: false }; lanes::standard().len()],
+            levels: [0.0; MAX_STEMS],
             download: None,
             unfetched: None,
             machine: None,
@@ -341,6 +345,8 @@ impl App {
                 None => {
                     let id = self.next_id;
                     self.next_id += 1;
+                    let lanes = lanes::standard();
+                    let stems = vec![Vec::new(); lanes.len()];
                     self.songs.push(Song {
                         id,
                         name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
@@ -352,7 +358,8 @@ impl App {
                         seen: Instant::now(),
                         frames: 0,
                         peaks: Vec::new(),
-                        stems: Default::default(),
+                        stems,
+                        lanes,
                         settled: 0,
                         drafted: 0,
                         growing: Vec::new(),
@@ -380,16 +387,24 @@ impl App {
         self.eager = false;
         self.spills.clear();
         self.trim();
-        let Some(song) = self.songs.iter_mut().find(|s| s.id == id) else { return };
-        song.seen = Instant::now();
-        if let State::Done(folder) = &song.state
-            && song.bank.is_none()
-            && !song.reopening
-        {
-            song.reopening = true;
-            self.worker.reopen(id, song.path.clone(), folder.clone());
+        let (count, bank, reopen) = {
+            let Some(song) = self.songs.iter_mut().find(|s| s.id == id) else { return };
+            song.seen = Instant::now();
+            let mut reopen = None;
+            if let State::Done(folder) = &song.state
+                && song.bank.is_none()
+                && !song.reopening
+            {
+                song.reopening = true;
+                reopen = Some((song.path.clone(), folder.clone()));
+            }
+            (song.lanes.len(), song.bank.clone(), reopen)
+        };
+        if let Some((path, folder)) = reopen {
+            self.worker.reopen(id, path, folder);
         }
-        self.player.load(song.bank.clone());
+        self.fit_mixer(count);
+        self.player.load(bank);
     }
 
     /// Sound takes a lot of memory: what was not looked at for longest lets go of it.
@@ -449,6 +464,7 @@ impl App {
         self.player.load(None);
         if let Some(s) = self.song(id) {
             let film = std::mem::take(&mut s.film);
+            s.lanes = lanes::standard();
             s.forget();
             if let State::Done(folder) = std::mem::replace(&mut s.state, State::Waiting) {
                 s.earlier = Some((folder, s.made, film));
@@ -514,12 +530,17 @@ impl App {
                     r.loading = false;
                     r.device = device;
                 }
+                let count = bank.stems();
                 if let Some(s) = self.song(id) {
                     s.frames = bank.frames();
                     s.peaks = peaks;
                     s.bank = Some(bank.clone());
+                    s.lanes = lanes::standard();
+                    s.stems = vec![Vec::new(); s.lanes.len()];
+                    (s.settled, s.drafted) = (0, 0);
                 }
                 if shown {
+                    self.fit_mixer(count);
                     self.player.load(Some(bank));
                 }
             }
@@ -584,17 +605,23 @@ impl App {
                 }
                 self.trim();
             }
-            Note::Reopened { bank, peaks, stems } => {
+            Note::Reopened { bank, peaks, stems, lanes } => {
+                let count = lanes.len();
                 if let Some(s) = self.song(id) {
                     s.reopening = false;
-                    (s.frames, s.settled) = (bank.frames(), bank.frames());
+                    s.lanes = lanes;
+                    (s.frames, s.settled, s.drafted) = (bank.frames(), bank.frames(), bank.frames());
                     (s.peaks, s.stems) = (peaks, stems);
+                    s.growing.clear();
                     if shown {
                         s.bank = Some(bank.clone());
-                        self.player.load(Some(bank));
-                        if std::mem::take(&mut self.eager) {
-                            self.player.toggle();
-                        }
+                    }
+                }
+                if shown {
+                    self.fit_mixer(count);
+                    self.player.load(Some(bank));
+                    if std::mem::take(&mut self.eager) {
+                        self.player.toggle();
                     }
                 }
             }
@@ -647,14 +674,26 @@ impl App {
 
     // ---- the mixer
 
-    /// How loud each stem is, after mute and solo.
-    pub fn gains(&self) -> [f32; 4] {
+    /// How loud each stem is, after mute and solo. One for each lane.
+    pub fn gains(&self) -> Vec<f32> {
         let solo = self.mixer.iter().any(|s| s.solo);
-        self.mixer.map(|s| if s.mute || (solo && !s.solo) { 0.0 } else { gain(s.level) })
+        self.mixer.iter().map(|s| if s.mute || (solo && !s.solo) { 0.0 } else { gain(s.level) }).collect()
+    }
+
+    /// Makes room for `count` lanes, keeping the settings of those that were there.
+    fn fit_mixer(&mut self, count: usize) {
+        let count = count.clamp(1, MAX_STEMS);
+        self.mixer.resize(count, Strip { level: 1.0, mute: false, solo: false });
+        self.mixture = ((usize::MAX, usize::MAX, usize::MAX), [0.0; MAX_STEMS]);
+        self.spills.clear();
+        self.apply_mixer();
     }
 
     /// Soloes a stem. `only` it, if asked, or none if it is that already.
     pub fn solo(&mut self, i: usize, only: bool) {
+        if i >= self.mixer.len() {
+            return;
+        }
         let on = !self.mixer[i].solo || only && self.mixer.iter().filter(|s| s.solo).count() > 1;
         if only {
             self.mixer.iter_mut().for_each(|s| s.solo = false);
@@ -667,14 +706,15 @@ impl App {
     }
 
     pub fn apply_mixer(&self) {
-        self.player.set_gains(self.gains());
+        let gains = self.gains();
+        self.player.set_gains(&gains);
     }
 
     // ---- other programs
 
-    pub fn drag_out(&mut self, stems: &[Stem], frame: &eframe::Frame) {
-        let Some(State::Done(folder)) = self.shown().map(|s| &s.state) else { return };
-        let paths: Vec<PathBuf> = stems.iter().map(|s| stem_file(folder, *s)).filter(|p| p.exists()).collect();
+    pub fn drag_out(&mut self, stems: &[usize], frame: &eframe::Frame) {
+        let Some((State::Done(folder), lanes)) = self.shown().map(|s| (&s.state, &s.lanes)) else { return };
+        let paths: Vec<PathBuf> = stems.iter().filter_map(|i| lanes.get(*i)).map(|lane| lane.path(folder)).filter(|p| p.exists()).collect();
         if paths.is_empty() {
             self.say("The files are no longer there");
             return;
@@ -717,9 +757,11 @@ impl App {
 
     fn choose_mix(&mut self, ctx: &egui::Context, format: Format) {
         let Some((State::Done(folder), name)) = self.shown().map(|s| (s.state.clone(), s.name.clone())) else { return };
-        let mix = Mix { folder, gains: self.gains(), format };
+        let gains = self.gains();
+        let stems: Vec<MixStem> = self.shown().map(|s| s.lanes.iter().zip(&gains).map(|(lane, gain)| MixStem::new(lane, &folder, *gain)).collect()).unwrap_or_default();
+        let mix = Mix { folder, stems, format };
         self.ask(ctx, move || {
-            let name = format!("{}.{}", export::title(&name, mix.gains), format.extension());
+            let name = format!("{}.{}", export::title(&name, &mix.stems), format.extension());
             let dialog = rfd::FileDialog::new().set_title("Save the mix").set_directory(&mix.folder).set_file_name(name).add_filter(format.name(), &[format.extension()]);
             dialog.save_file().map_or(Choice::Nothing, |p| Choice::Mix(mix, p))
         });
@@ -773,7 +815,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
             self.play();
         }
-        for (i, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].into_iter().enumerate() {
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let count = self.shown().map_or(self.mixer.len(), |s| s.lanes.len()).min(MAX_STEMS);
+        for (i, key) in digits.into_iter().enumerate().take(count) {
             for only in [true, false] {
                 if ctx.input_mut(|i| i.consume_key(if only { Modifiers::COMMAND } else { Modifiers::NONE }, key)) {
                     self.solo(i, only);
@@ -1142,6 +1186,8 @@ impl App {
             }
 
             let changed = self.shown().is_some_and(|s| s.made.is_some_and(|m| m != (self.settings.model(), self.settings.quality())));
+            let lanes_shown = self.shown().map_or(0, |s| s.lanes.len());
+            let drag_label = if lanes_shown == 4 { "Drag all four".to_string() } else { format!("Drag all {lanes_shown}") };
             let buttons = if done { 88.0 + 88.0 + 100.0 + if changed { 94.0 } else { 0.0 } } else if working { 84.0 } else { 0.0 };
             let (words, _) = ui.allocate_exact_size(vec2((ui.available_width() - buttons).max(0.0), 44.0), Sense::hover());
             let p = ui.painter();
@@ -1173,10 +1219,11 @@ impl App {
                     self.reveal();
                 }
                 self.mix_menu(ui);
-                let r = lamp_button(ui, &mut self.motion, vec2(92.0, 32.0), "Drag all four", false, LAMP);
+                let r = lamp_button(ui, &mut self.motion, vec2(92.0, 32.0), &drag_label, false, LAMP);
                 let held = ui.interact(r.rect, r.id.with("held"), Sense::drag());
                 if held.drag_started() {
-                    self.drag_out(&Stem::ALL, frame);
+                    let all: Vec<usize> = (0..lanes_shown).collect();
+                    self.drag_out(&all, frame);
                 }
                 held.on_hover_cursor(CursorIcon::Grab).tip("Drag all stems into another program");
             }
@@ -1212,9 +1259,9 @@ impl App {
     }
 
     /// How much of each stem there is around the playhead, as parts of a full tank.
-    fn mixture(&mut self) -> [f32; 4] {
+    fn mixture(&mut self) -> [f32; MAX_STEMS] {
         const MOST: f32 = 0.92;
-        let Some(song) = self.shown().filter(|s| s.frames > 0) else { return [0.0; 4] };
+        let Some(song) = self.shown().filter(|s| s.frames > 0) else { return [0.0; MAX_STEMS] };
         let playing = self.player.playing() || self.playhead > 0.0;
         // Once a second is often enough.
         let second = if playing { self.playhead as usize / Bank::RATE as usize + 1 } else { 0 };
@@ -1226,7 +1273,7 @@ impl App {
                 let near = all.get(here.saturating_sub(250).min(all.len())..(here + 250).min(all.len())).unwrap_or_default();
                 if playing && !near.is_empty() { 0.3 * mean(all) + 0.7 * mean(near) } else { mean(all) }
             };
-            let loud = song.stems.each_ref().map(|s| around(s));
+            let loud: [f32; MAX_STEMS] = std::array::from_fn(|i| song.stems.get(i).map_or(0.0, |s| around(s)));
             let all = loud.iter().sum::<f32>().max(1e-6);
             let filled = moment.1 as f32 / song.frames as f32;
             // In steps, so that small changes do not keep the taps running.
@@ -1234,7 +1281,7 @@ impl App {
             self.mixture = (moment, shares);
         }
         let gains = self.gains();
-        std::array::from_fn(|i| self.mixture.1[i] * gains[i])
+        std::array::from_fn(|i| self.mixture.1[i] * gains.get(i).copied().unwrap_or(0.0))
     }
 
     /// The tank, stirred by the music, the pointer and whoever shakes the window.
@@ -1262,7 +1309,8 @@ impl App {
         if self.motion.moving() && sure.is_some() {
             self.tank.repaint();
         }
-        self.tank.draw(ui.painter(), rect, bulb, clear, sure);
+        let colors: Vec<egui::Color32> = self.shown().map_or_else(|| lanes::standard().iter().map(|l| l.color).collect(), |s| s.lanes.iter().map(|l| l.color).collect());
+        self.tank.draw(ui.painter(), rect, bulb, clear, sure, &colors);
         let help = if sure.is_some() { "The liquids stay murky while the network is unsure who plays what." } else { "How much there is of each stem right now. Goes well with a stir." };
         r.tip(help);
     }

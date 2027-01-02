@@ -1,15 +1,18 @@
 //! Plays the stems of a song through a small mixer. Where they are not separated
 //! yet, the song itself plays. The audio callback never blocks, allocates or frees.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
 use crate::bank::Bank;
+use crate::lanes::MAX_STEMS;
 
 const NO_SEEK: u64 = u64::MAX;
+/// Stems in a song until a bank says otherwise.
+const FEW: usize = 4;
 
 struct Shared {
     next: Mutex<Option<Arc<Bank>>>,
@@ -19,12 +22,14 @@ struct Shared {
     playing: AtomicBool,
     volume: AtomicU32,
     /// How loud each stem is meant to be.
-    gains: [AtomicU32; 4],
+    gains: [AtomicU32; MAX_STEMS],
+    /// How many of them the song on play has.
+    stem_count: AtomicUsize,
     seek: AtomicU64,
     position: AtomicU64,
     level: AtomicU32,
     /// Loudest sample of each stem lately, after its fader.
-    peaks: [AtomicU32; 4],
+    peaks: [AtomicU32; MAX_STEMS],
     ended: AtomicBool,
     broken: AtomicBool,
 }
@@ -46,6 +51,7 @@ impl Player {
                 playing: AtomicBool::new(false),
                 volume: AtomicU32::new(volume.to_bits()),
                 gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+                stem_count: AtomicUsize::new(FEW),
                 seek: AtomicU64::new(NO_SEEK),
                 position: AtomicU64::new(0),
                 level: AtomicU32::new(0),
@@ -104,6 +110,7 @@ impl Player {
         s.playing.store(false, Relaxed);
         s.retired.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *s.next.lock().unwrap_or_else(|e| e.into_inner()) = bank.clone();
+        s.stem_count.store(bank.as_ref().map_or(FEW, |b| b.stems()), Relaxed);
         s.position.store(0, Relaxed);
         s.seek.store(0, Relaxed);
         s.ended.store(false, Relaxed);
@@ -160,11 +167,12 @@ impl Player {
         self.shared.volume.store(v.to_bits(), Relaxed);
     }
 
-    pub fn set_gains(&self, gains: [f32; 4]) {
-        for (to, g) in self.shared.gains.iter().zip(gains) {
-            to.store(g.to_bits(), Relaxed);
+    pub fn set_gains(&self, gains: &[f32]) {
+        for (i, to) in self.shared.gains.iter().enumerate() {
+            to.store(gains.get(i).copied().unwrap_or(0.0).to_bits(), Relaxed);
         }
     }
+
 
     /// Frames at [`Bank::RATE`].
     pub fn position(&self) -> usize {
@@ -184,9 +192,9 @@ impl Player {
         20.0 * f32::from_bits(self.shared.level.load(Relaxed)).max(1e-5).log10()
     }
 
-    pub fn peaks(&self) -> [f32; 4] {
+    pub fn peaks(&self) -> [f32; MAX_STEMS] {
         if !self.playing() {
-            return [0.0; 4];
+            return [0.0; MAX_STEMS];
         }
         self.shared.peaks.each_ref().map(|p| f32::from_bits(p.load(Relaxed)))
     }
@@ -224,22 +232,31 @@ pub fn gain(place: f32) -> f32 {
 
 /// Mixes a bank frame by frame. Everything that jumps is smoothed.
 struct Mixer {
-    gains: [f32; 4],
+    gains: [f32; MAX_STEMS],
     /// From the song itself, 0, to its stems, 1.
     split: f32,
-    peaks: [f32; 4],
+    peaks: [f32; MAX_STEMS],
 }
 
 impl Mixer {
-    fn frame(&mut self, bank: &Bank, frame: usize, ready: usize, targets: &[f32; 4]) -> [f32; 2] {
+    fn new() -> Self {
+        Self { gains: [1.0; MAX_STEMS], split: 0.0, peaks: [0.0; MAX_STEMS] }
+    }
+
+    fn frame(&mut self, bank: &Bank, frame: usize, ready: usize, targets: &[f32; MAX_STEMS], count: usize) -> [f32; 2] {
         // Change over a little before the stems run out.
         let there = frame + 2000 < ready || ready == bank.frames();
         self.split += (there as u8 as f32 - self.split) * 0.004;
         let mut out = [0.0; 2];
+        let count = count.min(MAX_STEMS).min(bank.stems());
         if self.split > 1e-3 {
-            for (i, gain) in self.gains.iter_mut().enumerate() {
-                *gain += (targets[i] - *gain) * 0.002;
-                let v = bank.stem(i, frame).map(|v| v * *gain);
+            for i in 0..MAX_STEMS {
+                if i >= count {
+                    self.peaks[i] = 0.0;
+                    continue;
+                }
+                self.gains[i] += (targets[i] - self.gains[i]) * 0.002;
+                let v = bank.stem(i, frame).map(|v| v * self.gains[i]);
                 self.peaks[i] = self.peaks[i].max(v[0].abs()).max(v[1].abs());
                 out[0] += v[0] * self.split;
                 out[1] += v[1] * self.split;
@@ -318,7 +335,7 @@ fn start<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
     let mut pos = 0usize;
     let mut fade = 0.0f32;
     let mut smooth = 0.0f32;
-    let mut mixer = Mixer { gains: [1.0; 4], split: 0.0, peaks: [0.0; 4] };
+    let mut mixer = Mixer::new();
     let mut between = Between::new(config.sample_rate);
     device.build_output_stream::<T, _, _>(
         config,
@@ -328,6 +345,7 @@ fn start<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
             }
             let volume = f32::from_bits(s.volume.load(Relaxed));
             let targets = s.gains.each_ref().map(|g| f32::from_bits(g.load(Relaxed)));
+            let count = s.stem_count.load(Relaxed);
             let ready = bank.as_ref().map_or(0, |b| b.ready());
             let (mut sum, mut n) = (0.0f32, 0u32);
             for frame in data.chunks_mut(channels) {
@@ -356,7 +374,7 @@ fn start<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
                     && let Some(b) = &bank
                 {
                     v = between.next(|| {
-                        let v = if pos < b.frames() { mixer.frame(b, pos, ready, &targets) } else { [0.0; 2] };
+                        let v = if pos < b.frames() { mixer.frame(b, pos, ready, &targets, count) } else { [0.0; 2] };
                         pos += 1;
                         v
                     });
@@ -426,14 +444,69 @@ mod tests {
     #[test]
     fn muted_stems_are_silent_and_the_song_fills_the_rest() {
         let tone = |k: f32| -> [Vec<f32>; 2] { [vec![k; 40_000], vec![k; 40_000]] };
-        let bank = Arc::new(Bank::new(&tone(0.5)));
-        let mut mixer = Mixer { gains: [1.0; 4], split: 0.0, peaks: [0.0; 4] };
+        let bank = Arc::new(Bank::new(&tone(0.5), 4));
+        let mut mixer = Mixer::new();
         for i in 0..5000 {
-            assert!((mixer.frame(&bank, i, bank.ready(), &[0.0; 4])[0] - 0.5).abs() < 1e-3);
+            assert!((mixer.frame(&bank, i, bank.ready(), &[0.0; MAX_STEMS], 4)[0] - 0.5).abs() < 1e-3);
         }
         let stems = [tone(0.2), tone(0.1), tone(0.1), tone(0.1)];
-        crate::bank::Filler::new(bank.clone()).push(stems.each_ref());
-        let last = (5000..20_000).map(|i| mixer.frame(&bank, i, bank.ready(), &[1.0, 0.0, 0.0, 0.0])[0]).last();
+        crate::bank::Filler::new(bank.clone()).push(stems.iter());
+        let last = (5000..20_000).map(|i| mixer.frame(&bank, i, bank.ready(), &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)[0]).last();
         assert!((last.unwrap() - 0.2).abs() < 1e-3);
+    }
+
+    #[test]
+    fn five_stems_mix_together_and_never_read_past_the_bank() {
+        let frames = 40_000;
+        let tone = |k: f32| -> [Vec<f32>; 2] { [vec![k; frames], vec![k; frames]] };
+        let bank = Arc::new(Bank::new(&tone(0.5), 5));
+        let stems = [tone(0.2), tone(0.1), tone(0.1), tone(0.15), tone(0.05)];
+        crate::bank::Filler::new(bank.clone()).push(stems.iter());
+        let mut mixer = Mixer::new();
+        let everything = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.5];
+        for i in 0..10_000 {
+            let out = mixer.frame(&bank, i, bank.ready(), &everything, 5);
+            if i > 9000 {
+                assert!((out[0] - 0.6).abs() < 1e-3, "{out:?}");
+                assert!((out[1] - 0.6).abs() < 1e-3, "{out:?}");
+            }
+        }
+        assert!(mixer.peaks[4] > 0.04 && mixer.peaks[5] == 0.0 && mixer.peaks[7] == 0.0);
+        // Only the piano: the other lanes fall silent.
+        let only_piano = [0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0];
+        let mut out = [0.0; 2];
+        for i in 10_000..30_000 {
+            out = mixer.frame(&bank, i, bank.ready(), &only_piano, 5);
+        }
+        assert!((out[0] - 0.15).abs() < 1e-3, "{out:?}");
+        // A song with fewer stems than the shared count leaves the rest unheard.
+        let four = Arc::new(Bank::new(&tone(0.5), 4));
+        let stems = [tone(0.2), tone(0.1), tone(0.1), tone(0.15)];
+        crate::bank::Filler::new(four.clone()).push(stems.iter());
+        let mut small = Mixer::new();
+        let targets = [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        for i in 0..8000 {
+            let _ = small.frame(&four, i, four.ready(), &targets, 5);
+        }
+        assert!(small.peaks[0] > 0.1 && small.peaks[4] == 0.0);
+    }
+
+    #[test]
+    fn loading_a_song_sets_its_stem_count_and_gains_zero_out_extra_slots() {
+        let frames = 1000;
+        let tone = |k: f32| -> [Vec<f32>; 2] { [vec![k; frames], vec![k; frames]] };
+        let gains = |p: &Player| p.shared.gains.each_ref().map(|g| f32::from_bits(g.load(Relaxed)));
+        let mut player = Player::new(0.8);
+        assert_eq!(player.shared.stem_count.load(Relaxed), 4);
+        let five = Arc::new(Bank::new(&tone(0.5), 5));
+        five.fill(&[tone(0.1), tone(0.2), tone(0.3), tone(0.25), tone(0.15)]);
+        player.load(Some(five));
+        assert_eq!(player.shared.stem_count.load(Relaxed), 5);
+        player.set_gains(&[1.0, 0.5, 0.0, 1.0, 0.25]);
+        assert_eq!(gains(&player), [1.0, 0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 0.0]);
+        player.set_gains(&[1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(gains(&player), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        player.load(None);
+        assert_eq!(player.shared.stem_count.load(Relaxed), 4);
     }
 }

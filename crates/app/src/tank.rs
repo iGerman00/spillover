@@ -1,4 +1,4 @@
-//! A glass tank of four liquids, one per stem, that takes the place of a meter.
+//! A glass tank of liquids, one per stem, that takes the place of a meter.
 //!
 //! The liquid is a few hundred drops that push each other apart (double density
 //! relaxation, after Clavet, Beaudoin and Poulin, 2005). Bass is the heaviest and vocals
@@ -6,6 +6,7 @@
 
 use eframe::egui::{self, Align2, Color32, ColorImage, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2};
 
+use crate::lanes::MAX_STEMS;
 use crate::theme::*;
 
 /// Drops in a full tank.
@@ -19,8 +20,8 @@ const REST: f32 = 2.3;
 const PRESSURE: f32 = 0.075;
 const NEAR: f32 = 0.16;
 const FASTEST: f32 = 3.0;
-/// How heavy the liquids are.
-const WEIGHT: [f32; 4] = [0.70, 0.90, 1.0, 0.80];
+/// How heavy the liquids are. Lanes past the first four only matter once a song has them.
+const WEIGHT: [f32; MAX_STEMS] = [0.70, 0.90, 1.0, 0.80, 0.85, 0.55, 0.75, 0.65];
 /// How far a drop is seen.
 const BLOB: f32 = 6.0;
 
@@ -35,9 +36,9 @@ struct Drop {
 #[derive(Default)]
 pub struct Stir {
     /// Drops there should be of each liquid, as parts of a full tank.
-    pub amounts: [f32; 4],
+    pub amounts: [f32; MAX_STEMS],
     /// How loud each stem is, 0..=1.
-    pub levels: [f32; 4],
+    pub levels: [f32; MAX_STEMS],
     /// How far the tank itself moved, in points.
     pub moved: Vec2,
     /// Where the pointer is inside, and how far it moved.
@@ -51,7 +52,7 @@ pub struct Tank {
     time: f32,
     /// Steps since anything last happened.
     calm: u32,
-    heard: [f32; 4],
+    heard: [f32; MAX_STEMS],
     speed: Vec2,
     chance: u32,
     texture: Option<TextureHandle>,
@@ -61,7 +62,7 @@ pub struct Tank {
 
 impl Default for Tank {
     fn default() -> Self {
-        Self { drops: Vec::new(), size: Vec2::ZERO, time: 0.0, calm: 0, heard: [0.0; 4], speed: Vec2::ZERO, chance: 0x2545_F491, texture: None, stale: true }
+        Self { drops: Vec::new(), size: Vec2::ZERO, time: 0.0, calm: 0, heard: [0.0; MAX_STEMS], speed: Vec2::ZERO, chance: 0x2545_F491, texture: None, stale: true }
     }
 }
 
@@ -87,20 +88,20 @@ impl Tank {
             self.lay(want);
             return false;
         }
-        let mut have = [0usize; 4];
+        let mut have = [0usize; MAX_STEMS];
         self.drops.iter().for_each(|d| have[d.stem] += 1);
         // The tank jerks one way, the liquid stays behind.
         let speed = stir.moved / (dt * PACE).max(0.1);
         let jerk = (speed - self.speed).clamp(Vec2::splat(-2.0), Vec2::splat(2.0)) * 0.6;
         self.speed = speed;
-        let kicks: [f32; 4] = std::array::from_fn(|s| (stir.levels[s] - self.heard[s] - 0.05).max(0.0));
+        let kicks: [f32; MAX_STEMS] = std::array::from_fn(|s| (stir.levels[s] - self.heard[s] - 0.05).max(0.0));
         // Falls more slowly than it rises, so that only new hits count.
         self.heard = std::array::from_fn(|s| stir.levels[s].max(self.heard[s] - dt * 1.6));
         let touched = stir.pointer.is_some_and(|(_, by)| by.length() > 0.2);
         if have != want || jerk.length() > 0.02 || touched || kicks.iter().any(|k| *k > 0.0) {
             self.calm = 0;
         }
-        if self.asleep() || (self.drops.is_empty() && want == [0; 4]) {
+        if self.asleep() || (self.drops.is_empty() && want == [0; MAX_STEMS]) {
             return false;
         }
         self.disturb(jerk, kicks, stir.pointer);
@@ -108,7 +109,7 @@ impl Tank {
         while self.time >= 1.0 {
             self.time -= 1.0;
             self.trade(want);
-            self.step(want == [0; 4]);
+            self.step(want == [0; MAX_STEMS]);
             self.calm += 1;
         }
         self.stale = true;
@@ -120,8 +121,8 @@ impl Tank {
     }
 
     /// Layers without any movement.
-    fn lay(&mut self, want: [usize; 4]) {
-        let mut have = [0usize; 4];
+    fn lay(&mut self, want: [usize; MAX_STEMS]) {
+        let mut have = [0usize; MAX_STEMS];
         self.drops.iter().for_each(|d| have[d.stem] += 1);
         if have == want && self.calm > 0 {
             return;
@@ -140,9 +141,9 @@ impl Tank {
     }
 
     /// Pushes from outside.
-    fn disturb(&mut self, jerk: Vec2, kicks: [f32; 4], pointer: Option<(Vec2, Vec2)>) {
+    fn disturb(&mut self, jerk: Vec2, kicks: [f32; MAX_STEMS], pointer: Option<(Vec2, Vec2)>) {
         // Every hit comes from somewhere along the floor.
-        let from: [f32; 4] = std::array::from_fn(|_| self.random() * self.size.x);
+        let from: [f32; MAX_STEMS] = std::array::from_fn(|_| self.random() * self.size.x);
         for d in &mut self.drops {
             d.v -= jerk;
             let k = kicks[d.stem];
@@ -159,10 +160,10 @@ impl Tank {
     }
 
     /// Pours in what is missing and lets out what is too much, a drop at a time.
-    fn trade(&mut self, want: [usize; 4]) {
-        let mut have = [0usize; 4];
+    fn trade(&mut self, want: [usize; MAX_STEMS]) {
+        let mut have = [0usize; MAX_STEMS];
         self.drops.iter().for_each(|d| have[d.stem] += 1);
-        if want == [0; 4] {
+        if want == [0; MAX_STEMS] {
             // The plug is out.
             let hole = vec2(self.size.x / 2.0, self.size.y);
             for _ in 0..6 {
@@ -172,7 +173,7 @@ impl Tank {
             }
             return;
         }
-        for stem in 0..4 {
+        for stem in 0..MAX_STEMS {
             if have[stem] > want[stem] {
                 let nth = (self.random() * have[stem] as f32) as usize;
                 if let Some(i) = self.drops.iter().enumerate().filter(|(_, d)| d.stem == stem).nth(nth).map(|(i, _)| i) {
@@ -181,13 +182,13 @@ impl Tank {
             }
         }
         for _ in 0..5 {
-            let short: [usize; 4] = std::array::from_fn(|s| want[s].saturating_sub(have[s]));
+            let short: [usize; MAX_STEMS] = std::array::from_fn(|s| want[s].saturating_sub(have[s]));
             let all: usize = short.iter().sum();
             if all == 0 {
                 return;
             }
             let mut pick = (self.random() * all as f32) as usize;
-            let stem = (0..4).find(|s| if pick < short[*s] { true } else { pick -= short[*s]; false }).unwrap_or(3);
+            let stem = (0..MAX_STEMS).find(|s| if pick < short[*s] { true } else { pick -= short[*s]; false }).unwrap_or(0);
             let at = vec2(spout(self.size) + (self.random() - 0.5) * 7.0, 1.0);
             if self.drops.iter().all(|d| (d.at - at).length() > 2.2) {
                 let v = vec2((self.random() - 0.5) * 0.1, 1.5);
@@ -295,9 +296,9 @@ impl Tank {
     }
 
     /// The liquid, seen against a light. `clear` is how strictly the colours keep apart.
-    fn picture(&self, [wide, high]: [usize; 2], clear: f32) -> ColorImage {
+    fn picture(&self, [wide, high]: [usize; 2], clear: f32, colors: &[Color32]) -> ColorImage {
         let scale = wide as f32 / self.size.x;
-        let mut field = vec![[0f32; 4]; wide * high];
+        let mut field = vec![[0f32; MAX_STEMS]; wide * high];
         let r = BLOB * scale;
         for d in &self.drops {
             let c = d.at * scale;
@@ -322,7 +323,7 @@ impl Tank {
                     return Color32::TRANSPARENT;
                 }
                 let (mut rgb, mut weights) = ([0f32; 3], 0.0);
-                for (f, c) in field[i].iter().zip(STEMS) {
+                for (f, c) in field[i].iter().zip(colors) {
                     let w = (f / all).powf(clear);
                     weights += w;
                     for (to, v) in rgb.iter_mut().zip([c.r(), c.g(), c.b()]) {
@@ -343,7 +344,7 @@ impl Tank {
 
     /// The tank in `rect`, which is a little larger than the liquid's own space. `sure`
     /// muddles the colours while the network is undecided, and is written on the glass.
-    pub fn draw(&mut self, p: &Painter, rect: Rect, light_on: f32, clear: f32, sure: Option<f32>) {
+    pub fn draw(&mut self, p: &Painter, rect: Rect, light_on: f32, clear: f32, sure: Option<f32>, colors: &[Color32]) {
         let bezel = CornerRadius::same(7);
         p.rect_filled(rect.translate(vec2(0.0, 1.0)), bezel, light(30));
         p.rect_filled(rect, bezel, Color32::from_rgb(0x16, 0x17, 0x18));
@@ -361,7 +362,7 @@ impl Tank {
         let scale = p.pixels_per_point();
         let pixels = [(glass.width() * scale).round() as usize, (glass.height() * scale).round() as usize];
         if self.size != Vec2::ZERO && (self.stale || self.texture.as_ref().is_none_or(|t| t.resolution() != pixels)) {
-            let picture = self.picture(pixels, clear);
+            let picture = self.picture(pixels, clear, colors);
             match &mut self.texture {
                 Some(t) => t.set(picture, TextureOptions::LINEAR),
                 None => self.texture = Some(p.ctx().load_texture("tank", picture, TextureOptions::LINEAR)),
@@ -416,8 +417,8 @@ fn spout(size: Vec2) -> f32 {
     size.x * 0.78
 }
 
-fn heaviest_first() -> [usize; 4] {
-    let mut all = [0, 1, 2, 3];
+fn heaviest_first() -> [usize; MAX_STEMS] {
+    let mut all = std::array::from_fn(|i| i);
     all.sort_by(|a, b| WEIGHT[*b].total_cmp(&WEIGHT[*a]));
     all
 }
@@ -434,24 +435,29 @@ mod tests {
 
     fn save(tank: &Tank, name: &str) {
         let Ok(folder) = std::env::var("TANK_SHOTS") else { return };
-        let i = tank.picture([560, 264], 3.0);
+        let i = tank.picture([560, 264], 3.0, &STEMS);
         let mut out = b"P6 560 264 255\n".to_vec();
         i.pixels().iter().for_each(|c| out.extend([c.r(), c.g(), c.b()]));
         std::fs::write(format!("{folder}/{name}.ppm"), out).unwrap();
     }
 
+    /// Parts of a full tank for the first four lanes, and none for the rest.
+    fn parts(four: [f32; 4]) -> [f32; MAX_STEMS] {
+        std::array::from_fn(|i| four.get(i).copied().unwrap_or(0.0))
+    }
+
     #[test]
     fn liquids_settle_into_layers_and_drain() {
         let mut tank = Tank::default();
-        let mut stir = Stir { amounts: [0.2, 0.3, 0.2, 0.3], ..Default::default() };
+        let mut stir = Stir { amounts: parts([0.2, 0.3, 0.2, 0.3]), ..Default::default() };
         run(&mut tank, &stir, 1.0);
         save(&tank, "a-pouring");
         run(&mut tank, &stir, 5.0);
         save(&tank, "b-poured");
-        stir.levels = [0.0, 0.9, 0.0, 0.0];
+        stir.levels = parts([0.0, 0.9, 0.0, 0.0]);
         run(&mut tank, &stir, 0.12);
         save(&tank, "c-hit");
-        stir.levels = [0.0; 4];
+        stir.levels = [0.0; MAX_STEMS];
         assert!(!run(&mut tank, &stir, 14.0), "it comes to rest");
         save(&tank, "d-rest");
         assert_eq!(tank.drops.len(), FULL);
@@ -460,7 +466,9 @@ mod tests {
             let of: Vec<f32> = tank.drops.iter().filter(|d| d.stem == s).map(|d| SIZE.y - d.at.y).collect();
             of.iter().sum::<f32>() / of.len() as f32
         };
-        let heights = heaviest_first().map(height);
+        let present: Vec<usize> = heaviest_first().into_iter().filter(|s| tank.drops.iter().any(|d| d.stem == *s)).collect();
+        assert_eq!(present.len(), 4);
+        let heights: Vec<f32> = present.iter().map(|s| height(*s)).collect();
         eprintln!("{heights:?} top {}", tank.drops.iter().map(|d| SIZE.y - d.at.y).fold(0.0, f32::max));
         assert!(heights.is_sorted(), "{heights:?}");
         // One stem goes, the others stay.
@@ -468,7 +476,7 @@ mod tests {
         run(&mut tank, &stir, 3.0);
         save(&tank, "e-muted");
         assert!(tank.drops.iter().all(|d| d.stem != 1));
-        stir.amounts = [0.0; 4];
+        stir.amounts = [0.0; MAX_STEMS];
         run(&mut tank, &stir, 0.5);
         save(&tank, "f-draining");
         assert!(!run(&mut tank, &stir, 12.0));
@@ -478,8 +486,43 @@ mod tests {
     #[test]
     fn reduced_motion_lays_still_layers() {
         let mut tank = Tank::default();
-        let stir = Stir { amounts: [0.2, 0.3, 0.2, 0.3], ..Default::default() };
+        let stir = Stir { amounts: parts([0.2, 0.3, 0.2, 0.3]), ..Default::default() };
         assert!(!tank.flow(0.016, SIZE, &stir, true));
         assert_eq!(tank.drops.len(), FULL);
+    }
+
+    #[test]
+    fn piano_and_rest_have_liquids_of_their_own() {
+        let mut tank = Tank::default();
+        let colors: Vec<Color32> = crate::lanes::piano().iter().map(|l| l.color).collect();
+        let mut stir = Stir { amounts: parts([0.15, 0.2, 0.2, 0.15]), ..Default::default() };
+        stir.amounts[4] = 0.3;
+        run(&mut tank, &stir, 8.0);
+        assert_eq!(tank.drops.len(), FULL);
+        for stem in 0..5 {
+            assert!(tank.drops.iter().any(|d| d.stem == stem), "no liquid for stem {stem}");
+        }
+        assert!(tank.drops.iter().all(|d| d.stem < 5));
+        // A tank of rest alone is drawn in the rest colour: cool, not warm.
+        let mut tank = Tank::default();
+        let mut rest_only = Stir { amounts: parts([0.0; 4]), ..Default::default() };
+        rest_only.amounts[4] = 0.9;
+        run(&mut tank, &rest_only, 8.0);
+        assert!(tank.drops.len() > 400 && tank.drops.iter().all(|d| d.stem == 4));
+        let cool = |picture: &ColorImage| {
+            picture.pixels().iter().filter(|c| c.a() > 0 && c.g() as u16 > c.r() as u16 + 20 && c.b() as u16 > c.r() as u16 + 20).count()
+        };
+        assert!(cool(&tank.picture([280, 132], 3.0, &colors)) > 50, "rest is not drawn in its own colour");
+        // Without the fifth colour there is nothing to draw it with.
+        assert_eq!(cool(&tank.picture([280, 132], 3.0, &STEMS)), 0);
+        // Letting the piano go leaves rest behind.
+        let mut tank = Tank::default();
+        let mut both = Stir { amounts: parts([0.15, 0.2, 0.2, 0.15]), ..Default::default() };
+        both.amounts[4] = 0.3;
+        run(&mut tank, &both, 8.0);
+        both.amounts[3] = 0.0;
+        run(&mut tank, &both, 3.0);
+        assert!(tank.drops.iter().all(|d| d.stem != 3));
+        assert!(tank.drops.iter().any(|d| d.stem == 4));
     }
 }

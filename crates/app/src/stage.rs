@@ -1,14 +1,15 @@
 //! The middle of the window: the song, the lens over the part being worked on, and
-//! the four lanes its lamps fall into.
+//! the lanes its lamps fall into.
 
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, CursorIcon, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, Role, lerp, pos2, vec2};
-use spillover_engine::{Model, Stem};
+use spillover_engine::Model;
 use spillover_models as models;
 
 use crate::app::{App, COLUMN, Progress, State};
 use crate::bank::{Bank, PEAK};
+use crate::lanes;
 use crate::lens::{Lens, PITCHES, Spark, TIMES};
 use crate::motion::{Feel, QUICK, SMOOTH};
 use crate::theme::*;
@@ -108,7 +109,8 @@ impl App {
         // The welcome takes the place of everything but the lens.
         let strip = Rect::from_min_max(body.min + vec2(CONTROLS, 0.0), pos2(body.right(), body.top() + 46.0));
         let above = self.motion.to("strip", if new { 0.0 } else { 66.0 }, SMOOTH);
-        let below = if new { 330.0 } else { 4.0 * 38.0 + 3.0 * 6.0 + 30.0 };
+        let count = self.shown().map_or(lanes::standard().len(), |s| s.lanes.len()).max(1);
+        let below = if new { 330.0 } else { count as f32 * 38.0 + (count - 1) as f32 * 6.0 + 30.0 };
         let top = body.top() + above;
         let matrix = Lens::fit(Rect::from_min_max(pos2(body.left() + 7.0, top + 7.0), pos2(body.right() - 7.0, body.bottom() - below - 23.0)), scale);
         let full = matrix.expand(6.0);
@@ -143,14 +145,14 @@ impl App {
             return;
         }
 
-        let height = (lanes.height() - 3.0 * 6.0) / 4.0;
-        let rows: [Rect; 4] = std::array::from_fn(|i| Rect::from_min_size(lanes.min + vec2(0.0, i as f32 * (height + 6.0)), vec2(lanes.width(), height)));
-        for (i, row) in rows.into_iter().enumerate() {
+        let height = ((lanes.height() - (count - 1) as f32 * 6.0) / count as f32).max(0.0);
+        let rows: Vec<Rect> = (0..count).map(|i| Rect::from_min_size(lanes.min + vec2(0.0, i as f32 * (height + 6.0)), vec2(lanes.width(), height))).collect();
+        for (i, row) in rows.iter().copied().enumerate() {
             self.lane(ui, i, row, frame);
         }
         self.card(ui, if hidden { lanes } else { matrix });
         if !hidden {
-            self.fall(ui.painter(), matrix, rows);
+            self.fall(ui.painter(), matrix, &rows);
         }
     }
 
@@ -163,7 +165,7 @@ impl App {
         // The whole picture comes up once the last lamps have fallen.
         let up = self.motion.from("again", 0.0, (again && self.spills.is_empty()) as u8 as f32, Feel(7.0, 1.0));
         if again {
-            let audible = self.gains().map(|g| g > 0.0);
+            let audible = lanes::audible(&self.gains());
             let left = self.motion.to(("page", self.shown_id()), page, SMOOTH).max(0.0);
             let playing = self.motion.to("sweep", self.player.playing() as u8 as f32, SMOOTH);
             // Apart, as the song holds the film.
@@ -342,8 +344,8 @@ impl App {
     }
 
     fn lane(&mut self, ui: &mut Ui, i: usize, row: Rect, frame: &eframe::Frame) {
-        let color = STEMS[i];
-        let name = ["Vocals", "Drums", "Bass", "Other"][i];
+        let Some(spec) = self.shown().and_then(|s| s.lanes.get(i)).copied() else { return };
+        let (color, name) = (spec.color, spec.label);
         let controls = Rect::from_min_max(row.min, pos2(row.left() + CONTROLS, row.bottom()));
         let well = Rect::from_min_max(pos2(controls.right(), row.top()), row.max);
         self.surface.well(ui.painter(), well, 5);
@@ -351,7 +353,7 @@ impl App {
         // The name, with a lamp that follows the sound.
         let level = self.motion.to(("level", i), self.levels[i], Feel(30.0, 1.0)).clamp(0.0, 1.0);
         let lamp = pos2(controls.left() + 10.0, controls.center().y);
-        let audible = self.gains()[i] > 0.0;
+        let audible = self.gains().get(i).is_some_and(|g| *g > 0.0);
         if level > 0.02 && !flat() {
             ui.painter().add(egui::Shadow { offset: [0, 0], blur: 12, spread: 1, color: color.gamma_multiply(0.7 * level) }.as_shape(Rect::from_center_size(lamp, vec2(9.0, 9.0)), CornerRadius::same(5)));
         }
@@ -392,7 +394,7 @@ impl App {
         let inner = lane_wave(well);
         let Some(song) = self.shown() else { return };
         let (frames, done) = (song.frames, matches!(song.state, State::Done(_)));
-        let gain = self.gains()[i];
+        let gain = self.gains().get(i).copied().unwrap_or(0.0);
         let settled = song.settled as f32;
         let ages: Vec<(&Growth, f32)> = song.growing.iter().map(|g| (g, g.born.elapsed().as_secs_f32())).collect();
         let (still, hidden) = (self.motion.reduced, self.settings.hide_lamps);
@@ -427,7 +429,7 @@ impl App {
             p.rect_filled(grip, 4, shade(cap_face(), if r.hovered() { 0.12 } else { -0.1 }));
             icons::grip(p, grip.center(), LEGEND);
             if r.drag_started() {
-                self.drag_out(&[Stem::ALL[i]], frame);
+                self.drag_out(&[i], frame);
             }
             r.on_hover_cursor(CursorIcon::Grab).tip(format!("Drag {} into another program", name.to_lowercase()));
         }
@@ -435,10 +437,11 @@ impl App {
 
     /// Lamps leave the matrix, squeeze together and land where they belong in the song.
     /// Those of a stem nobody hears just go out.
-    fn fall(&self, p: &Painter, matrix: Rect, rows: [Rect; 4]) {
-        let Some(frames) = self.shown().map(|s| s.frames as f32).filter(|f| *f > 0.0) else { return };
+    fn fall(&self, p: &Painter, matrix: Rect, rows: &[Rect]) {
+        let Some(song) = self.shown().filter(|s| s.frames > 0) else { return };
+        let frames = song.frames as f32;
         let cell = vec2(matrix.width() / TIMES as f32, matrix.height() / PITCHES as f32);
-        let audible = self.gains().map(|g| g > 0.0);
+        let gains = self.gains();
         let mut mesh = Mesh::default();
         for spill in &self.spills {
             let age = spill.born.elapsed().as_secs_f32();
@@ -451,20 +454,23 @@ impl App {
                 if t >= 1.0 {
                     continue;
                 }
+                // The model's Other is heard through both Piano and Rest, so its lamps go to both.
+                let Some(lane) = lanes::landing(s.stem, s.time, s.pitch, &song.lanes) else { continue };
+                let color = song.lanes[lane].color;
                 let from: Pos2 = pos2((matrix.left() + (s.time + spill.away + 0.5) * cell.x).min(matrix.right()), matrix.bottom() - (s.pitch + 0.5) * cell.y);
-                if !audible[s.stem] {
-                    let color = STEMS[s.stem].gamma_multiply(0.6 * s.glow * (1.0 - 2.5 * t).max(0.0));
+                if !gains.get(lane).is_some_and(|g| *g > 0.0) {
+                    let color = color.gamma_multiply(0.6 * s.glow * (1.0 - 2.5 * t).max(0.0));
                     mesh.add_colored_rect(Rect::from_center_size(from, vec2(1.0, 1.0) * cell.min_elem() * 0.85), color);
                     continue;
                 }
-                let row = rows[s.stem];
+                let Some(row) = rows.get(lane).copied() else { continue };
                 let inner = lane_wave(Rect::from_min_max(pos2(row.left() + CONTROLS, row.top()), row.max));
                 let to = pos2(lerp(inner.x_range(), (frame / frames).clamp(0.0, 1.0)), row.center().y + (s.pitch / PITCHES as f32 - 0.5) * -0.5 * row.height());
                 // First sideways into the funnel, then ever faster down.
                 let ease = t * t * (3.0 - 2.0 * t);
                 let at = pos2(lerp(from.x..=to.x, ease), lerp(from.y..=to.y, t * t));
                 let size = lerp(cell.min_elem() * 0.85..=1.8, ease) * 0.5;
-                let color = STEMS[s.stem].gamma_multiply((0.35 + 0.65 * s.glow) * (1.0 - (t - 0.85).max(0.0) * 5.0));
+                let color = color.gamma_multiply((0.35 + 0.65 * s.glow) * (1.0 - (t - 0.85).max(0.0) * 5.0));
                 mesh.add_colored_rect(Rect::from_center_size(at, vec2(2.0, 2.0 + 2.5 * t) * size), color);
             }
         }

@@ -10,6 +10,7 @@ use spillover_engine::{Audio, Error, Event, Look, Model, Options, Quality, Split
 use spillover_models as models;
 
 use crate::bank::{Bank, Filler, peaks};
+use crate::lanes::{self, LaneSpec};
 use crate::settings::Place;
 
 /// The model leaves memory after this long without work.
@@ -37,10 +38,10 @@ pub enum Note {
     Heard,
     Look { looks: Vec<Look>, step: usize, steps: usize },
     /// Peaks of the next stretch of all stems, and of what is known beyond it.
-    Settled { start: usize, frames: usize, peaks: [Vec<f32>; 4], ahead: usize, draft: [Vec<f32>; 4] },
+    Settled { start: usize, frames: usize, peaks: Vec<Vec<f32>>, ahead: usize, draft: Vec<Vec<f32>> },
     Saved { folder: PathBuf },
-    /// A finished song, back from its files.
-    Reopened { bank: Arc<Bank>, peaks: Vec<f32>, stems: [Vec<f32>; 4] },
+    /// A finished song, back from its files, with the stems those files hold.
+    Reopened { bank: Arc<Bank>, peaks: Vec<f32>, stems: Vec<Vec<f32>>, lanes: Vec<LaneSpec> },
     Failed(String),
     Stopped,
 }
@@ -129,7 +130,7 @@ fn run(inbox: &Receiver<Order>, say: &Sender<(usize, Note)>, stop: &Mutex<Arc<At
     }
 }
 
-fn at_bank_rate(a: &Audio) -> [Vec<f32>; 2] {
+pub(crate) fn at_bank_rate(a: &Audio) -> [Vec<f32>; 2] {
     a.channels.each_ref().map(|c| dsp::resample(c, a.rate, Bank::RATE, dsp::FINE))
 }
 
@@ -156,7 +157,7 @@ fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &d
         return Err(Error::Stopped);
     }
     let own = at_bank_rate(&song);
-    let bank = Arc::new(Bank::new(&own));
+    let bank = Arc::new(Bank::new(&own, Stem::ALL.len()));
     let device = match &splitter.trouble {
         Some(e) => format!("{}, as the GPU failed: {}", splitter.device, e.split_whitespace().collect::<Vec<_>>().join(" ")),
         None => splitter.device.clone(),
@@ -171,8 +172,9 @@ fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &d
             Event::Look { looks, step, steps, .. } => Note::Look { looks, step, steps },
             Event::Done { start, stems, ahead } => {
                 let (sure, draft) = (in_order(&stems), in_order(&ahead));
-                filler.push(sure);
-                Note::Settled { start, frames: sure[0][0].len(), peaks: sure.map(peaks), ahead: draft[0][0].len(), draft: draft.map(peaks) }
+                filler.push(sure.iter().copied());
+                let ahead_peaks = draft.iter().map(|s| peaks(s)).collect();
+                Note::Settled { start, frames: sure[0][0].len(), peaks: sure.iter().map(|s| peaks(s)).collect(), ahead: draft[0][0].len(), draft: ahead_peaks }
             }
         });
     };
@@ -206,24 +208,47 @@ fn make_folder(output: &Path, name: &str) -> std::io::Result<PathBuf> {
     unreachable!("the loop returns")
 }
 
+/// Which stems a finished folder holds: the piano split when both of its halves are there.
+pub fn saved_lanes(folder: &Path) -> Vec<LaneSpec> {
+    let split = lanes::piano();
+    if split.iter().all(|lane| lane.path(folder).is_file()) { split } else { lanes::standard() }
+}
+
+/// A finished song read back from its folder.
+pub(crate) struct Reread {
+    pub bank: Arc<Bank>,
+    pub peaks: Vec<f32>,
+    /// Peaks of each stem, in the order of `lanes`.
+    pub stems: Vec<Vec<f32>>,
+    pub lanes: Vec<LaneSpec>,
+}
+
 fn reopen(song: &Path, folder: &Path) -> Result<Note, Error> {
+    let Reread { bank, peaks, stems, lanes } = load_bank(song, folder)?;
+    Ok(Note::Reopened { bank, peaks, stems, lanes })
+}
+
+/// Reads a finished song and the stems its folder holds into a bank of their own.
+pub(crate) fn load_bank(song: &Path, folder: &Path) -> Result<Reread, Error> {
+    let lanes = saved_lanes(folder);
     let read = |path: &Path| Ok::<_, Error>(at_bank_rate(&decode(path)?));
-    // All five at once, as someone is waiting.
-    let (own, mut stems) = std::thread::scope(|s| {
+    // All of them at once, as someone is waiting.
+    let (own, stems) = std::thread::scope(|s| {
         let song = s.spawn(|| read(song));
-        let stems = Stem::ALL.map(|stem| s.spawn(move || read(&stem_file(folder, stem))));
+        let stems: Vec<_> = lanes.iter().map(|lane| s.spawn(move || read(&lane.path(folder)))).collect();
         let lost = |_| Err(Error::Decode("its reader gave up".into()));
-        (song.join().unwrap_or_else(lost), stems.map(|t| t.join().unwrap_or_else(lost)))
+        let stems = stems.into_iter().map(|t| t.join().unwrap_or_else(lost)).collect::<Vec<Result<_, Error>>>();
+        (song.join().unwrap_or_else(lost), stems)
     });
     let own = own?;
-    for s in stems.iter_mut().flatten().flatten() {
-        s.resize(own[0].len(), 0.0);
+    let mut stems = stems.into_iter().collect::<Result<Vec<_>, Error>>()?;
+    for s in &mut stems {
+        s.iter_mut().for_each(|c| c.resize(own[0].len(), 0.0));
     }
-    let [a, b, c, d] = stems;
-    let stems = [a?, b?, c?, d?];
-    let bank = Arc::new(Bank::new(&own));
-    Filler::new(bank.clone()).push(stems.each_ref());
-    Ok(Note::Reopened { bank, peaks: peaks(&own), stems: stems.each_ref().map(peaks) })
+    let bank = Arc::new(Bank::new(&own, stems.len()));
+    bank.fill(&stems);
+    let stem_peaks = stems.iter().map(peaks).collect();
+    Ok(Reread { bank, peaks: peaks(&own), stems: stem_peaks, lanes })
 }
 
 #[cfg(test)]
@@ -236,6 +261,24 @@ mod tests {
         let name = folder_name(Path::new("/music/My song...mp3"), Model::Small, Quality::Medium);
         assert_eq!(make_folder(&out, &name).unwrap(), out.join("My song.. (Small, high)"));
         assert_eq!(make_folder(&out, &name).unwrap(), out.join("My song.. (Small, high) 2"));
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn a_folder_reopens_in_the_layout_its_files_make() {
+        let out = std::env::temp_dir().join(format!("spillover-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let touch = |lane: &LaneSpec| std::fs::write(lane.path(&out), b"wav").unwrap();
+        let four = lanes::standard();
+        four.iter().for_each(touch);
+        assert_eq!(saved_lanes(&out), four);
+        // Half a split is not a split.
+        touch(&lanes::piano()[3]);
+        assert_eq!(saved_lanes(&out), four);
+        touch(&lanes::piano()[4]);
+        assert_eq!(saved_lanes(&out), lanes::piano());
+        // Even with other.wav still there, a split folder opens in five lanes.
+        assert_eq!(saved_lanes(&out).iter().map(|l| l.file).collect::<Vec<_>>(), ["vocals", "drums", "bass", "piano", "rest"]);
         std::fs::remove_dir_all(out).unwrap();
     }
 }

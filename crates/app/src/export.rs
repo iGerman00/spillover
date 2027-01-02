@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use flacenc::component::BitRepr;
 use flacenc::error::Verify;
 use mp3lame_encoder::{Bitrate, Builder, DualPcm, FlushGap, Quality};
-use spillover_engine::{Error, Stem, decode, dsp, wav};
+use spillover_engine::{Error, decode, dsp, wav};
 
-use crate::job::stem_file;
+use crate::lanes::LaneSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Format {
@@ -46,20 +46,34 @@ impl Format {
     }
 }
 
+/// One stem of a mix: what it is called, where its sound is, and how loud it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixStem {
+    pub label: String,
+    pub path: PathBuf,
+    pub gain: f32,
+}
+
+impl MixStem {
+    pub fn new(lane: &LaneSpec, folder: &Path, gain: f32) -> Self {
+        Self { label: lane.label.to_lowercase(), path: lane.path(folder), gain }
+    }
+}
+
 /// A mix to be saved.
 pub struct Mix {
     pub folder: PathBuf,
-    pub gains: [f32; 4],
+    pub stems: Vec<MixStem>,
     pub format: Format,
 }
 
 /// What to call a song with some stems left out.
-pub fn title(song: &str, gains: [f32; 4]) -> String {
-    let names = |on: bool| Stem::ALL.iter().zip(gains).filter(|(_, g)| (*g > 0.0) == on).map(|(s, _)| s.name()).collect::<Vec<_>>();
+pub fn title(song: &str, stems: &[MixStem]) -> String {
+    let names = |on: bool| stems.iter().filter(|s| (s.gain > 0.0) == on).map(|s| s.label.to_lowercase()).collect::<Vec<_>>();
     let (heard, silent) = (names(true), names(false));
-    match silent[..] {
+    match silent.as_slice() {
         [] => format!("{song} (mix)"),
-        ["vocals"] => format!("{song} (instrumental)"),
+        [one] if one == "vocals" => format!("{song} (instrumental)"),
         [one] => format!("{song} (no {one})"),
         _ => format!("{song} ({})", heard.join(", ")),
     }
@@ -105,15 +119,15 @@ pub fn save(mix: &Mix, path: &Path) -> Result<(PathBuf, f32), Error> {
 fn blend(mix: &Mix) -> Result<([Vec<f32>; 2], u32), Error> {
     let mut sum: [Vec<f32>; 2] = Default::default();
     let mut rate = 0;
-    for (stem, gain) in Stem::ALL.into_iter().zip(mix.gains) {
-        if gain == 0.0 {
+    for stem in &mix.stems {
+        if stem.gain == 0.0 {
             continue;
         }
-        let sound = decode(&stem_file(&mix.folder, stem))?;
+        let sound = decode(&stem.path)?;
         rate = sound.rate;
         for (sum, new) in sum.iter_mut().zip(&sound.channels) {
             sum.resize(sum.len().max(new.len()), 0.0);
-            sum.iter_mut().zip(new).for_each(|(s, n)| *s += n * gain);
+            sum.iter_mut().zip(new).for_each(|(s, n)| *s += n * stem.gain);
         }
     }
     if sum[0].is_empty() { Err(Error::Empty) } else { Ok((sum, rate)) }
@@ -177,6 +191,7 @@ fn mp3(path: &Path, sound: &[Vec<f32>; 2], rate: u32) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes;
     use std::f32::consts::TAU;
 
     const RATE: u32 = 44_100;
@@ -186,17 +201,27 @@ mod tests {
         [c.clone(), c.iter().map(|v| -v).collect()]
     }
 
+    fn mixer(lanes: &[LaneSpec], folder: &Path, gains: &[f32], format: Format) -> Mix {
+        let stems = lanes.iter().zip(gains).map(|(lane, gain)| MixStem::new(lane, folder, *gain)).collect();
+        Mix { folder: folder.into(), stems, format }
+    }
+
+    fn titled(lanes: &[LaneSpec], gains: &[f32]) -> String {
+        title("S", &mixer(lanes, Path::new(""), gains, Format::Wav).stems)
+    }
+
     #[test]
     fn mixes_come_back_as_they_were_heard() {
         let folder = std::env::temp_dir().join(format!("spillover-mix-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
+        let four = lanes::standard();
         let stems = [tone(300.0, 0.4), tone(500.0, 0.4), tone(700.0, 0.9), tone(900.0, 0.9)];
-        for (stem, sound) in Stem::ALL.into_iter().zip(&stems) {
-            wav::save(&stem_file(&folder, stem), sound, RATE).unwrap();
+        for (lane, sound) in four.iter().zip(&stems) {
+            wav::save(&lane.path(&folder), sound, RATE).unwrap();
         }
         for format in Format::ALL {
             for (gains, loud) in [([0.0, 1.0, 0.5, 0.0], false), ([0.0, 0.0, 1.0, 1.0], true)] {
-                let mix = Mix { folder: folder.clone(), gains, format };
+                let mix = mixer(&four, &folder, &gains, format);
                 let (path, down) = save(&mix, &folder.join("My song v1.2")).unwrap();
                 assert_eq!(path.extension().unwrap(), format.extension());
                 assert_eq!(down > 0.0, loud && format != Format::Wav);
@@ -218,10 +243,58 @@ mod tests {
     }
 
     #[test]
+    fn five_stems_are_all_that_a_piano_mix_contains() {
+        let folder = std::env::temp_dir().join(format!("spillover-piano-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let five = lanes::piano();
+        let stems = [tone(300.0, 0.1), tone(500.0, 0.1), tone(600.0, 0.1), tone(700.0, 0.2), tone(800.0, 0.05)];
+        for (lane, sound) in five.iter().zip(&stems) {
+            wav::save(&lane.path(&folder), sound, RATE).unwrap();
+        }
+        // Other is not part of a split song: a stray other.wav must not be mixed in.
+        wav::save(&folder.join("other.wav"), &tone(900.0, 0.5), RATE).unwrap();
+        let gains = [0.0, 0.0, 0.0, 1.0, 1.0];
+        let mix = mixer(&five, &folder, &gains, Format::Wav);
+        assert_eq!(title("Split song", &mix.stems), "Split song (piano, rest)");
+        let (path, down) = save(&mix, &folder.join("Split song")).unwrap();
+        assert_eq!(name(&path), "Split song.wav");
+        assert_eq!(down, 0.0);
+        let back = decode(&path).unwrap();
+        assert_eq!((back.rate, back.len()), (RATE, stems[0][0].len()));
+        for i in 5000..80_000 {
+            for c in 0..2 {
+                let want = stems[3][c][i] + stems[4][c][i];
+                assert!((back.channels[c][i] - want).abs() < 1e-6, "{i}: {} {want}", back.channels[c][i]);
+            }
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 6 + 1);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn name(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
     fn titles_say_what_is_left() {
-        let all = [([1.0; 4], "S (mix)"), ([0.0, 1.0, 0.2, 1.0], "S (instrumental)"), ([1.0, 0.0, 1.0, 1.0], "S (no drums)"), ([1.0, 0.0, 1.0, 0.0], "S (vocals, bass)")];
+        let four = lanes::standard();
+        let all = [([1.0, 1.0, 1.0, 1.0], "S (mix)"), ([0.0, 1.0, 0.2, 1.0], "S (instrumental)"), ([1.0, 0.0, 1.0, 1.0], "S (no drums)"), ([1.0, 0.0, 1.0, 0.0], "S (vocals, bass)")];
         for (gains, name) in all {
-            assert_eq!(title("S", gains), name);
+            assert_eq!(titled(&four, &gains), name);
+        }
+        let five = lanes::piano();
+        let split = [
+            ([1.0, 1.0, 1.0, 1.0, 1.0], "S (mix)"),
+            ([0.0, 1.0, 1.0, 1.0, 1.0], "S (instrumental)"),
+            ([0.0, 0.0, 0.0, 1.0, 0.0], "S (piano)"),
+            ([1.0, 1.0, 1.0, 0.0, 1.0], "S (no piano)"),
+            ([1.0, 0.0, 0.0, 1.0, 0.0], "S (vocals, piano)"),
+            ([1.0, 1.0, 1.0, 0.0, 0.0], "S (vocals, drums, bass)"),
+            ([1.0, 1.0, 1.0, 1.0, 0.0], "S (no rest)"),
+            ([0.5, 0.0, 0.0, 0.0, 0.5], "S (vocals, rest)"),
+        ];
+        for (gains, name) in split {
+            assert_eq!(titled(&five, &gains), name);
         }
     }
 }
